@@ -1,0 +1,890 @@
+---
+title: "Forecasting Hourly Traffic Volume on Interstate 94"
+subtitle: "HarvardX Data Science Capstone PH125.9x: Choose Your Own Project"
+author: "Frazer Clark"
+date: "December 2026"
+output: pdf_document
+geometry: margin=0.8in
+header-includes:
+  - \usepackage{float}
+  - \usepackage{placeins}
+  - \usepackage{longtable}
+  - \usepackage{booktabs}
+  - \hyphenpenalty=10000
+  - \exhyphenpenalty=10000
+  - \usepackage{etoolbox}
+  - \makeatletter
+  - \patchcmd{\@maketitle}{\vskip 2em}{\vskip\dimexpr 2em-2.2cm\relax}{}{}
+  - \makeatother
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 6.5,
+  fig.height = 3.3,
+  fig.align = "center",
+  fig.pos = "H"
+)
+
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(randomForest)
+
+# This Rmd belongs in the submission folder. All paths below are therefore
+# relative to that folder. Hence the  report is independent of the author's
+# earlier exploratory workspace.
+required_report_files <- c(
+  "results/development_results.rds",
+  "data/final_holdout_data.rds",
+  "results/final_holdout_predictions.rds",
+  "results/final_holdout_results.rds",
+  "results/actual_vs_forecast_holdout_results.rds"
+)
+
+stopifnot(all(file.exists(required_report_files)))
+
+# Load the explicitly saved development objects. These were generated without
+# loading the separately stored final holdout dataset.
+development_results <- readRDS(
+  "results/development_results.rds"
+)
+
+list2env(development_results, envir = environment())
+
+# Add the original holdout-period source records only for complete descriptive
+# coverage of the published UCI dataset. The models were already frozen before
+# these records were used by the final-evaluation script.
+holdout_package <- readRDS(
+  "data/final_holdout_data.rds"
+)
+
+traffic <- bind_rows(
+  traffic,
+  holdout_package$holdout_source_records
+)
+
+holdout_evaluation <- readRDS(
+  "results/final_holdout_predictions.rds"
+)
+
+final_holdout_results <- readRDS(
+  "results/final_holdout_results.rds"
+)
+
+weather_sensitivity_results <- readRDS(
+  "results/actual_vs_forecast_holdout_results.rds"
+)
+
+# Create one traffic observation per timestamp. Repeated source rows contain
+# alternative weather descriptions but the same traffic count.
+traffic_hourly <- traffic %>%
+  group_by(date_time) %>%
+  summarise(
+    traffic_volume = first(traffic_volume),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    date_time_parsed = as.POSIXct(
+      date_time,
+      format = "%Y-%m-%d %H:%M:%S",
+      tz = "America/Chicago"
+    ),
+    month_start = as.Date(
+      paste0(substr(date_time, 1, 7), "-01")
+    )
+  )
+
+monthly_coverage <- traffic_hourly %>%
+  count(month_start, name = "recorded_hours")
+
+profile_data <- rolling_data %>%
+  mutate(
+    day_type = ifelse(
+      weekday %in% c("Saturday", "Sunday"),
+      "Weekend",
+      "Weekday"
+    )
+  ) %>%
+  group_by(season, day_type, hour) %>%
+  summarise(
+    mean_traffic = mean(traffic_volume),
+    .groups = "drop"
+  )
+
+# Make the saved benchmark/tree results presentation-ready. Random-forest
+# variants are reported separately using the expanding-window tests below.
+initial_model_results <- initial_model_results %>%
+  transmute(
+    Model = recode(
+      model,
+      "Weekday-hour mean benchmark" = "Weekday-hour mean benchmark",
+      "Regression tree" = "Regression tree"
+    ),
+    RMSE,
+    MAE
+  )
+
+# Assemble comparable expanding-window results from the saved objects.
+rolling_plot_data <- rolling_results %>%
+  filter(
+    as.character(model) %in% c(
+      "calendar_only",
+      "temperature_only",
+      "precipitation_only",
+      "all_weather"
+    )
+  ) %>%
+  transmute(
+    fold,
+    model = as.character(model),
+    RMSE,
+    MAE
+  ) %>%
+  bind_rows(
+    ensemble_results %>%
+      filter(
+        model == "temperature_precipitation_ensemble"
+      ) %>%
+      transmute(
+        fold,
+        model = "temperature_precipitation_ensemble",
+        RMSE,
+        MAE
+      ),
+    adaptive_lag_results %>%
+      filter(window_days == 28) %>%
+      transmute(
+        fold,
+        model = "adaptive_final_model",
+        RMSE,
+        MAE
+      )
+  )
+
+model_labels <- c(
+  calendar_only = "Calendar and holiday",
+  temperature_only = "Forecast temperature",
+  precipitation_only = "Forecast precipitation",
+  all_weather = "All forecast weather",
+  temperature_precipitation_ensemble = "Temperature-precipitation ensemble",
+  adaptive_final_model = "Adaptive final model"
+)
+
+rolling_plot_data$model_label <- factor(
+  model_labels[rolling_plot_data$model],
+  levels = unname(model_labels)
+)
+
+rolling_summary_table <- rolling_plot_data %>%
+  group_by(model_label) %>%
+  summarise(
+    mean_RMSE = mean(RMSE),
+    mean_MAE = mean(MAE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(mean_RMSE))
+
+holdout_diagnostics <- with(
+  holdout_evaluation,
+  {
+    absolute_error <- abs(actual_traffic - adaptive_prediction)
+    data.frame(
+      Measure = c(
+        "Mean actual traffic (vehicles per hour)",
+        "Mean prediction (vehicles per hour)",
+        "Mean error (actual minus predicted)",
+        "Mean absolute error",
+        "Median absolute error",
+        "RMSE",
+        "Normalized MAE",
+        "Normalized RMSE",
+        "Predictions within 100 vehicles per hour",
+        "Predictions within 250 vehicles per hour",
+        "Predictions within 500 vehicles per hour",
+        "Correlation between actual and predicted traffic"
+      ),
+      Result = c(
+        sprintf("%.1f", mean(actual_traffic)),
+        sprintf("%.1f", mean(adaptive_prediction)),
+        sprintf("%.1f", mean(actual_traffic - adaptive_prediction)),
+        sprintf("%.1f", mean(absolute_error)),
+        sprintf("%.1f", median(absolute_error)),
+        sprintf("%.1f", sqrt(mean((actual_traffic - adaptive_prediction)^2))),
+        sprintf("%.2f%%", 100 * mean(absolute_error) / mean(actual_traffic)),
+        sprintf("%.2f%%", 100 * sqrt(mean((actual_traffic - adaptive_prediction)^2)) / mean(actual_traffic)),
+        sprintf("%.1f%%", 100 * mean(absolute_error <= 100)),
+        sprintf("%.1f%%", 100 * mean(absolute_error <= 250)),
+        sprintf("%.1f%%", 100 * mean(absolute_error <= 500)),
+        sprintf("%.4f", cor(actual_traffic, adaptive_prediction))
+      )
+    )
+  }
+)
+
+error_thresholds <- data.frame(
+  threshold = factor(
+    c("Within 100", "Within 250", "Within 500"),
+    levels = c("Within 100", "Within 250", "Within 500")
+  ),
+  percentage = c(
+    100 * mean(abs(holdout_evaluation$actual_traffic - holdout_evaluation$adaptive_prediction) <= 100),
+    100 * mean(abs(holdout_evaluation$actual_traffic - holdout_evaluation$adaptive_prediction) <= 250),
+    100 * mean(abs(holdout_evaluation$actual_traffic - holdout_evaluation$adaptive_prediction) <= 500)
+  )
+)
+
+# Display the entire holdout period in weekly panels. This avoids selecting
+# a visually favourable interval and keeps the recurring daily cycle legible.
+holdout_weekly_plot <- holdout_evaluation %>%
+  mutate(
+    # Convert explicitly in the road counter's local time. Without the
+    # time-zone argument, late-evening records can be assigned to the next
+    # UTC date, creating an artificial final panel in October.
+    calendar_date = as.Date(
+      date_time_parsed,
+      tz = "America/Chicago"
+    ),
+    week_start = calendar_date -
+      (as.integer(format(calendar_date, "%u")) - 1),
+    displayed_week_start = pmax(
+      week_start,
+      min(calendar_date)
+    ),
+    week_label = ifelse(
+      week_start < min(calendar_date),
+      paste0(
+        format(displayed_week_start, "%d %b"),
+        " (partial)"
+      ),
+      format(displayed_week_start, "%d %b")
+    ),
+    week = factor(
+      week_label,
+      levels = unique(week_label)
+    ),
+    hour_in_week =
+      (as.integer(format(calendar_date, "%u")) - 1) * 24 +
+      as.integer(format(
+        date_time_parsed,
+        "%H",
+        tz = "America/Chicago"
+      ))
+  )
+
+development_hour_diagnostics <- diagnostic_by_hour %>%
+  select(hour, RMSE, MAE, mean_error)
+```
+
+```{=latex}
+\vspace*{-1.4cm}
+```
+
+# Executive summary
+
+This report presents the work carried out for the 'Choose Your Own Project' element of the edX/HarvardX Data Science Capstone course. The project developed a model to predict vehicles per hour on westbound Interstate 94 in Minneapolis--St Paul, Minnesota, using contextual information including time, date and weather conditions. The core data were obtained from the University of California, Irvine (UCI) Machine Learning Repository, and contain traffic counts, calendar information and contemporaneous weather observations between October 2012 and September 2018. 
+
+To make the exercise more useful as a potential operational forecasting tool, separate Global Forecast System (GFS) prospective weather forecasts were obtained from the National Science Foundation National Center for Atmospheric Research (NSF NCAR) Research Data Archive, and matched to the traffic data by timestamp. This allowed the construction of a model whose forecasts were based solely on data available at the time of the prediction, rather than 'hindsight' drawing on actual weather data post hoc. This refinement aimed to transform the model from a theoretical predictive exercise to a practical tool which could be useful to highway authorities and urban planners.
+
+Initial exploration of the data identified strong and recurring variations in vehicle numbers by hour, weekday, season and holiday status: weekday commuting peaks contrasted with later, flatter weekend patterns, while holidays and seasons shifted the typical profile. The analysis compared several predictive approaches, including a regression tree and random forests. Model design and tuning used chronological development data only. The selected model combined separate random forests using archived GFS temperature and precipitation data available by the traffic forecast issue time, then applied a conservative adjustment based on recent deviations from the traffic observed at the same hour one week earlier.
+
+Across five expanding-window development tests, the selected adaptive model achieved mean RMSE of `r sprintf("%.1f", mean(adaptive_lag_results$RMSE[adaptive_lag_results$window_days == 28]))` vehicles per hour and mean MAE of `r sprintf("%.1f", mean(adaptive_lag_results$MAE[adaptive_lag_results$window_days == 28]))` vehicles per hour. After the specification was frozen, the component forests were refitted using eligible development observations for which the hourly traffic count was complete by the 24-hour cut-off for the first holdout prediction. On the July–September 2018 holdout,the model achieved a final RMSE of **`r sprintf("%.1f", final_holdout_results$RMSE[2])` vehicles per hour** and MAE of **`r sprintf("%.1f", final_holdout_results$MAE[2])` vehicles per hour**. The final MAE was equivalent to `r sprintf("%.2f", 100 * mean(abs(holdout_evaluation$actual_traffic - holdout_evaluation$adaptive_prediction)) / mean(holdout_evaluation$actual_traffic))`% of mean traffic.
+
+# Introduction and overview
+
+## Purpose and potential use
+
+Forecasts of vehicles per hour can support short-term operational planning, including decisions about monitoring, staffing, traveller information, maintenance scheduling, diversion planning and responses to expected congestion. This project therefore asks:
+
+> How accurately can traffic volume at the monitored section of Interstate 94 be predicted 24 hours in advance using information that would genuinely be available at the time of prediction?
+
+The analysis is designed as a forecasting exercise rather than a causal study. It aims to predict likely traffic volumes, not to establish that any individual weather or calendar characteristic causes a particular pattern or change. The intended practical output is a model capable of issuing a prediction 24 hours before the relevant period.
+
+\newpage
+
+## Data sources and principal variables
+
+Table 1 sets out the key data sources and variables used in the project.
+
+\renewcommand{\arraystretch}{1.25}
+
+```{r data-sources-table}
+data_sources <- data.frame(
+  Dataset = c(
+    "Metro Interstate Traffic Volume",
+    "Archived GFS 24-hour forecast products"
+  ),
+  Source = c(
+    "UCI Machine Learning Repository",
+    "NSF NCAR Research Data Archive"
+  ),
+  Coverage = c(
+    "Oct 2012 to Sep 2018",
+    "Oct 2016 to Sep 2018"
+  ),
+  Main_variables = c(
+    "Hourly traffic volume, timestamp, holiday and retrospective weather",
+    "Temperature, six-hour precipitation, rain, snow, freezing rain and ice pellets"
+  ),
+  Role = c(
+    "Outcome, calendar features and retrospective sensitivity analysis",
+    "Weather information available 24 hours before the predicted period"
+  )
+)
+
+kable(
+  data_sources,
+  col.names = c("Dataset", "Source", "Coverage", "Main variables", "Role"),
+  caption = "Data sources used in the project",
+  position = "H"
+)
+```
+
+\renewcommand{\arraystretch}{1.0}
+\vspace{-0.9\baselineskip}
+
+\begingroup
+\footnotesize
+\noindent\textit{Note:} UCI is the University of California, Irvine Machine Learning Repository (\url{https://archive.ics.uci.edu/dataset/492/metro+interstate+traffic+volume}). GFS is the Global Forecast System produced by the US National Centers for Environmental Prediction. NSF NCAR is the National Science Foundation National Center for Atmospheric Research; its archive is available through the Geoscience Data Exchange (\url{https://gdex.ucar.edu/datasets/d084001/}). The UCI data are licensed under the Creative Commons Attribution 4.0 International licence. For ease of reference, the traffic data and historical GFS forecast extracts underlying the analysis are provided at https://github.com/frazerclark/harvardx-traffic-volume-capstone.
+\par
+\endgroup
+\vspace{0.7\baselineskip}
+
+The core UCI dataset describes westbound traffic recorded by automatic traffic recorder station 301 on an eight-lane urban section of Interstate 94 in St Paul, within the Minneapolis--St Paul metropolitan area and west of North Victoria Street. The straight-line distance from that mapped road location to the GFS point from which weather forecast data were taken (45 degrees north, 93 degrees west) is approximately 12 km (7.5 miles). This distance is smaller than the north--south spacing of the GFS 0.25-degree grid; hence the GFS point can be considered a reasonable proxy for local atmospheric conditions. That said, the slight difference in location means that conditions may not be identical to those observed at the road itself---a limitation which is discussed in more detail below.[^weather-proxy]
+
+Table 2 below summarises the model's principal outcome and predictor variables. The outcome variable, `traffic_volume`, is the number of vehicles recorded during each hour---which this report abbreviates throughout to 'vehicles per hour'. The main predictors derived or assembled for modelling were hour of day, weekday, month, holiday status, forecast temperature and forecast precipitation. Alternative models also examined categorical forecasts for rain, snow, freezing rain and ice pellets. Short-term trends in traffic volume were incorporated by assessing the difference between the model's prediction for the equivalent hour one week earlier and the actual traffic observed in that hour, and adjusting the prediction for the current hour upwards or downwards accordingly.
+
+[^weather-proxy]: World Meteorological Organization guidance treats spatial representativeness as a genuine measurement issue, and Reeves (2016) documents important horizontal and temporal variability in precipitation type.
+
+\renewcommand{\arraystretch}{1.18}
+
+```{r variables-table}
+variable_table <- data.frame(
+  Variable = c(
+    "traffic_volume", "hour", "weekday", "month", "is_holiday",
+    "temp_forecast_c", "precipitation_forecast_6h",
+    "rain/snow/freezing-rain/ice-pellet forecasts"
+  ),
+  Type = c(
+    "Numeric", "Integer", "Categorical", "Integer", "Categorical",
+    "Numeric", "Numeric", "Indicators"
+  ),
+  Meaning = c(
+    "Vehicles per hour during the target period (outcome)",
+    "Local hour from 0 to 23",
+    "Day of week in Minneapolis civil time",
+    "Calendar month from 1 to 12",
+    "Ordinary day or named holiday period",
+    "Latest eligible GFS temperature forecast in degrees Celsius",
+    "Forecast precipitation accumulated over six hours",
+    "Forecast presence of the corresponding precipitation type"
+  )
+)
+
+kable(
+  variable_table,
+  col.names = c("Variable", "Type", "Meaning"),
+  caption = "Principal outcome and predictor variables",
+  position = "H"
+)
+```
+
+\renewcommand{\arraystretch}{1.0}
+\vspace{-0.9\baselineskip}
+
+\begingroup
+\footnotesize
+\noindent\textit{Note:} Forecast temperature was supplied in Kelvin and converted to degrees Celsius; precipitation is expressed in millimetres accumulated over six hours.
+\par
+\endgroup
+\vspace{0.7\baselineskip}
+
+# Methods and analysis
+
+## Data inspection and cleaning
+
+The original UCI file contained 48,204 combined traffic-and-weather rows and nine columns, but only 40,575 distinct timestamps. Where timestamps were repeated across multiple rows, the rows generally described different weather conditions recorded during the same hour—for example, “light rain” and “light intensity drizzle”. Importantly, all records with the same timestamp contained the same traffic count, confirming that they represented a single hourly traffic observation rather than separate traffic measurements. For the retrospective actual-weather sensitivity analysis, the multiple weather rows also had to be consolidated into one record per timestamp. Duplicate temperature values were averaged to produce a single representative temperature for the hour: this left the result unchanged where the values were identical, and avoided arbitrarily selecting one row where they differed. Precipitation was treated differently, because averaging a positive rain or snow value with zero values from other weather-description rows could understate the actual recorded precipitation. Conversely, adding the values could count the same event more than once. The highest combined rain-or-snow value reported for each timestamp was therefore retained, preserving any recorded precipitation without double-counting it.
+
+Other data-quality issues identified at this stage included: incomplete periods, ten impossible temperature values of 0 Kelvin (-273.15 Celsius) and one implausible rainfall value of 9,831.3 mm. These records occurred before the modelling period, and therefore did not affect the fitted models or their reported performance. Their treatment has nevertheless been specified in the submitted code, rather than applied through undocumented manual editing, so that the same cleaned dataset can be produced whenever the analysis is rerun. 
+
+The period beginning in October 2016 was selected because its hourly coverage was substantially more complete than in earlier periods, and because archived GFS weather forecast data were available for the same period.
+
+\renewcommand{\arraystretch}{1.35}
+
+```{r cleaning-table}
+cleaning_decisions <- data.frame(
+  Issue = c(
+    "Repeated traffic timestamps",
+    "Incomplete historical coverage",
+    "Impossible temperature values",
+    "Implausible rainfall value",
+    "Forecast time zone",
+    "Six-hour forecast intervals"
+  ),
+  Finding = c(
+    "Alternative weather descriptions but identical traffic counts",
+    "Several earlier months contained substantial gaps",
+    "Ten records reported 0 Kelvin",
+    "One record reported 9,831.3 mm in one hour",
+    "GFS timestamps were supplied in UTC",
+    "Precipitation forecasts covered six-hour accumulations"
+  ),
+  Treatment = c(
+    "Retained one traffic count per timestamp",
+    "Used the substantially more complete period from October 2016",
+    "Converted these values to missing for retrospective-weather analysis",
+    "Converted values above 100 mm to missing",
+    "Converted to Minneapolis civil time, including daylight-saving changes",
+    "Converted to hourly aligned predictors for merging with traffic records"
+  )
+)
+
+kable(
+  cleaning_decisions,
+  caption = "Principal data-quality issues and treatments",
+  position = "H"
+)
+```
+
+\renewcommand{\arraystretch}{1.0}
+
+## Coverage and chronological design
+
+Figure 1 shows recorded hours of traffic observations by month. The lower axis labels show every other month (2 = February, 4 = April, 6 = June, 8 = August, 10 = October, 12 = December); years appear above the plot, and vertical lines mark the start of each new year. This clearly shows the gaps in available data for the 2014/16 period, which were the main reason for focusing model development on the period starting October 2016. The pale-blue background identifies the development period used for training, validation and model selection; the pale-red background identifies the protected final holdout period.
+
+```{r monthly-coverage, fig.cap="Recorded traffic observations by month", fig.height=3.0}
+ggplot(monthly_coverage, aes(month_start, recorded_hours)) +
+  geom_rect(
+    data = data.frame(
+      xmin = as.Date(c("2016-10-01", "2018-07-01")),
+      xmax = as.Date(c("2018-06-30", "2018-09-30")),
+      period = c("Development", "Final holdout")
+    ),
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf, fill = period),
+    inherit.aes = FALSE,
+    alpha = 0.10
+  ) +
+  geom_vline(
+    xintercept = as.numeric(as.Date(paste0(2013:2018, "-01-01"))),
+    colour = "grey65", linewidth = 0.3
+  ) +
+  geom_col(fill = "grey45", width = 25) +
+  
+   scale_y_continuous(
+    limits = c(0, 850),
+    breaks = seq(0, 800, by = 200),
+    expand = expansion(mult = c(0, 0))
+  ) +
+  
+  scale_x_date(
+    breaks = seq(as.Date("2012-10-01"), as.Date("2018-09-01"), by = "2 months"),
+    labels = function(x) as.integer(format(x, "%m")),
+    minor_breaks = NULL,
+    sec.axis = dup_axis(
+      breaks = as.Date(c("2012-11-01", paste0(2013:2017, "-07-01"), "2018-05-01")),
+      labels = as.character(2012:2018),
+      name = NULL
+    )
+  ) +
+  geom_hline(yintercept = 24 * 28, linetype = 3, colour = "grey35") +
+  scale_fill_manual(
+    values = c("Development" = "steelblue", "Final holdout" = "firebrick")
+  ) +
+  labs(
+    x = "Month",
+    y = "Recorded hours",
+    fill = NULL,
+    title = "Monthly coverage of traffic observations"
+  ) +
+  theme_minimal(base_size = 9) +
+  theme(
+    legend.position = "top",
+    axis.text.x.bottom = element_text(size = 7),
+    axis.text.x.top = element_text(size = 8),
+    panel.grid.major.x = element_blank(),
+    plot.title = element_text(size = 10)
+  )
+```
+
+To produce training and validation datasets, the data were divided chronologically rather than randomly. A random split would have allowed observations from later dates to help predict earlier dates, and hence given an unrealistic impression of prospective performance. The initial development split used October 2016--December 2017 for training and January--June 2018 for validation. The robustness of the model was then assessed through five expanding-window tests, each fitting on eligible earlier observations whose hourly counts were complete by the first forecast issue time of that fold and testing the following quarter. The same completed-hour rule applied to the initial training and validation split. For each successive fold, the training window therefore grew while the checking window moved forward through time. This design tests whether conclusions survive changing seasons while always respecting time order. The data for the holdout period of July--September 2018 was stored in a separate file and remained untouched until the model specification had been frozen.
+
+Table 4 below summarises the approach to splitting and analysing the data for development and testing.
+
+\pagebreak[3]
+
+```{r split-table}
+split_table <- data.frame(
+  Portion = c(
+    "Initial training period",
+    "Initial validation period",
+    "Expanding-window development tests",
+    "Final holdout"
+  ),
+  Period = c(
+    "October 2016--December 2017",
+    "January--June 2018",
+    "Five quarterly checks from 2017 Q2 to 2018 Q2",
+    "July--September 2018"
+  ),
+  Observations = c(
+    "10,883",
+    "4,329",
+    "Varied by fold",
+    "2,204"
+  ),
+  Purpose = c(
+    "Initial fitting and model exploration",
+    "Initial comparison and tuning",
+    "Test consistency across seasons and expanding training samples",
+    "One final evaluation after model selection"
+  )
+)
+
+kable(
+  split_table,
+  col.names = c("Portion", "Period", "Hours", "Purpose"),
+  caption = "Chronological development and evaluation design"
+)
+```
+
+## Exploration of recurring traffic patterns
+
+Hourly traffic varied substantially with day type and season (Figure 2). Weekdays showed pronounced peaks at the morning and evening 'rush hour', while weekends followed a later and flatter pattern. These findings justified including hour and weekday as core predictors and allowing models to represent their interactions. Seasonal differences justified the inclusion of individual months, and the use of validation periods spanning several seasons.
+
+```{r traffic-profiles, fig.cap="Average hourly traffic by season and day type", fig.height=4.0}
+ggplot(
+  profile_data,
+  aes(
+    x = hour,
+    y = mean_traffic,
+    colour = day_type
+  )
+) +
+  geom_line(linewidth = 0.7) +
+  facet_wrap(
+    ~ season,
+    ncol = 2,
+    axes = "all_x",
+    axis.labels = "all_x"
+  ) +
+  scale_x_continuous(breaks = seq(0, 23, by = 4)) +
+  scale_colour_manual(
+    values = c("Weekday" = "steelblue4", "Weekend" = "darkorange3")
+  ) +
+  labs(
+    x = "Hour of day",
+    y = "Mean traffic volume (vehicles per hour)",
+    colour = NULL,
+    title = "Daily traffic patterns differ by season and type of day"
+  ) +
+  theme_minimal(base_size = 9) +
+  theme(
+    legend.position = "top",
+    plot.title = element_text(size = 10)
+  )
+```
+
+## Integrating prospective weather forecasts
+
+The UCI dataset includes actual weather observed at or around the traffic hour. Such information is useful descriptively, but would not be known when issuing a forecast one day earlier. Separate GFS forecasts were therefore obtained for the nearby grid point described above. These forecast data had a 24-hour lead from GFS run initialisation (i.e. when the forecast was made) to their valid time (i.e. when the forecast weather was due). Precipitation represented a six-hour accumulation ending at the forecast's valid time. Traffic timestamps were interpreted in Minneapolis civil time, accounting for daylight-saving changes, and converted to Coordinated Universal Time (UTC) for matching. To simulate the circumstances of forecasting traffic one day ahead, the analysis used only information that would have been available 24 hours before the start of each hour being predicted. For each weather input, it used the most recent usable GFS forecast that would have been available by that cut-off. The analysis assumed that the weather forecasts from each GFS run became available six hours after the run began. This rule applied to both development and holdout forecasts. Hence, although the valid time of the selected forecast could be earlier than the actual traffic target hour,it was treated as a suitable proxy for the purposes of the model. 
+
+The addition of actual weather forecast data converted the project from a retrospective prediction exercise into a more realistic prospective forecasting tool. It also provided an opportunity to compare the predictive value of forecast weather versus actual (subsequently observed) weather.
+
+## Models and algorithms
+
+Prediction error was assessed primarily using root mean squared error (RMSE), measured in vehicles per hour. RMSE squares each hourly error before averaging, and therefore gives greater weight to relatively large errors. Mean absolute error (MAE) was also reported, because it represents the average absolute difference between predicted and observed traffic, and is easier to interpret operationally.
+
+The first benchmark calculated 168 means from the training data: one for each combination of seven weekdays and 24 hours. It then assigned the corresponding historical mean to every validation timestamp. This is a transparent and useful baseline comparator because it already captures how traffic typically varies by hour of day and day of the week.
+
+A regression tree was then fitted using the calendar predictors available at the forecast date: hour of day, weekday and month. Starting with all training observations together, the tree repeatedly selected a predictor and cut-point that divided them into two groups whose traffic volumes were more similar within each group. Further splits produced terminal groups, and each prediction was the mean traffic volume in the relevant terminal group. This approach can represent non-linear relationships and interactions without imposing a linear functional form. However, individual trees can be unstable: a modest change in the data can change an early split and all branches below it. It can also create overly coarse boundaries---for example, assigning every hour on one side of a chosen cut-point the same prediction even when traffic levels change gradually or sharply within that range.
+
+As Table 5 shows, the individual regression tree performed less accurately than the straightforward weekday-hour benchmark.
+
+```{r initial-model-table}
+kable(
+  initial_model_results,
+  digits = 1,
+  caption = "Initial validation results for benchmark and machine-learning models"
+)
+```
+
+This poor result for the regression tree remains informative, demonstrating that a nominally more flexible algorithm does not automatically improve prediction. As an alternative, a second algorithm was developed using a random-forest approach. This averages predictions from many trees fitted to resampled observations and randomized subsets of predictors. This generally reduces the instability of an individual tree and can capture interactions between hour, weekday, season, holiday status and weather. Thus the project uses two distinct machine-learning algorithms---a regression tree and random forests---with the latter going materially beyond linear regression.
+
+## Weather models, ensemble and adaptive adjustment
+
+Separate random forests were constructed for forecast temperature and forecast precipitation. Both retained hour, weekday, month and holiday status; the temperature forest added the latest eligible forecast temperature, while the precipitation forest added the latest eligible six-hour forecast precipitation total. Each forest contained 300 trees and used a minimum terminal-node size of 10 observations. The `mtry` parameter---the number of candidate predictors randomly considered at each split---was tuned using development data only. Candidate values were compared on the initial validation period and checked through chronological backtesting; the final temperature and precipitation components each used `mtry = 3`. Additional variants combined several weather fields within one forest. Because the two selected component models (one for forecast temperature and one for forecast precipitation) made somewhat different errors, their predictions were averaged to create an equal-weight ensemble. The forest settings and ensemble structure were frozen before the final holdout evaluation.
+
+Development testing showed that traffic patterns changed over time in ways not fully explained by calendar and weather variables. Hence as a final refinement the model examined the traffic observed at the same local hour one week earlier. It calculated the difference between that observation and the ensemble's prediction for the earlier hour. A positive value meant that the earlier model had underpredicted traffic; a negative value meant that it had overpredicted. The procedure then added a fraction of this recent anomaly to the current ensemble prediction.
+
+To avoid overcompensating for these short-term variations, the anomaly was capped at plus or minus 500 vehicles per hour. For each new forecast, the procedure examined a 28-day history window ending at the model cut-off time (i.e. 24 hours before the start of the hour being predicted). For each eligible hour in that window, the ensemble’s prediction error was paired with the capped error for the same hour one week earlier. These pairs showed whether the ensemble tended to overpredict or underpredict in the same direction a week later, and helped determine how much weight to give the previous week’s error when adjusting the new prediction. 
+
+The weight was estimated by least squares, with the intercept fixed at zero. For each eligible hour, the ensemble’s prediction error was multiplied by the capped error for the same hour one week earlier. The resulting products were added together, and that sum was divided by the sum of the squared capped errors. The estimated weight was then constrained to lie between zero and 0.5: negative relationships produced no adjustment, while estimates above 0.5 were capped. An adjustment was made only when at least 168 eligible earlier observations were available. The estimation history included only hours that had already ended by the cut-off, i.e. 24 hours before the start of the hour being predicted. As holidays generally see atypical traffic patterns, the weekly adjustment was made only when both the target day and the previous-week source day were 'ordinary' days. 
+
+These settings were chosen and checked without using the final holdout. Trailing windows of 28, 56 and 84 days were compared across the five expanding-window development tests. The 28-day version achieved the lowest mean RMSE and MAE, and was therefore selected as the most responsive of the tested specifications. The remaining limits were conservative safeguards: capping the anomaly at 500 vehicles prevented an isolated exceptional week from dominating a forecast; restricting the weight to 0--0.5 allowed the weekly signal to refine, but not replace, the weather-and-calendar ensemble; and requiring 168 eligible observations provided the equivalent of at least one full week of hourly evidence before estimating an adjustment. All these choices were frozen before the holdout was evaluated.
+
+In simplified notation, the final prediction was
+
+$$
+\widehat{y}_t =
+0.5\widehat{y}_{T,t} + 0.5\widehat{y}_{P,t}
++ w_t\,\operatorname{clip}
+\left(y_{t-168}-\widehat{y}_{t-168},-500,500\right),
+$$
+
+where $\widehat{y}_{T,t}$ and $\widehat{y}_{P,t}$ are the temperature- and precipitation-forest predictions and $w_t$ is the adaptively estimated weight. The expression uses the previous week's *model error*, rather than assuming that the previous week's raw traffic count is itself an adequate forecast.
+
+# Results
+
+## Expanding-window development results
+
+Figure 3 shows that the model's performance during the development phase varied markedly between quarters. This confirmed the value of chronological testing across several seasons rather than relying on one favourable validation period. The ensemble and adaptive adjustment provided greater overall robustness than any single weather specification.
+
+```{r rolling-performance, fig.cap="RMSE across the five expanding-window development tests", fig.height=2.9}
+ggplot(
+  rolling_plot_data,
+  aes(
+    x = fold,
+    y = RMSE,
+    colour = model_label,
+    group = model_label
+  )
+) +
+  geom_line(linewidth = 0.6) +
+  geom_point(size = 1.8) +
+  labs(
+    x = "Checking period",
+    y = "RMSE (vehicles per hour)",
+    colour = NULL,
+    title = "Model performance varied across seasons"
+  ) +
+  theme_minimal(base_size = 8.5) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 7.5),
+    plot.title = element_text(size = 10)
+  )
+```
+
+Table 6 below summarises the model's mean performance across the expanding-window tests. The selected 28-day adaptive model achieved mean development RMSE of `r sprintf("%.1f", mean(adaptive_lag_results$RMSE[adaptive_lag_results$window_days == 28]))` vehicles per hour and mean MAE of `r sprintf("%.1f", mean(adaptive_lag_results$MAE[adaptive_lag_results$window_days == 28]))` vehicles per hour. Relative to the underlying temperature--precipitation ensemble, it reduced mean RMSE by approximately `r sprintf("%.2f", mean(adaptive_lag_results$RMSE_improvement_percent[adaptive_lag_results$window_days == 28]))`% and mean MAE by `r sprintf("%.2f", mean(adaptive_lag_results$MAE_improvement_percent[adaptive_lag_results$window_days == 28]))`%.
+
+```{r rolling-summary-table}
+kable(
+  rolling_summary_table,
+  digits = 1,
+  col.names = c("Model", "Mean RMSE", "Mean MAE"),
+  caption = "Mean performance across five expanding-window tests"
+)
+```
+
+The remaining development errors were concentrated around the morning rush-hour peak and, to a lesser extent, the evening rush hour and late-evening drop-off in traffic (Figure 4). This finding has operational implications, and highlights an area where the model would benefit from further refinement. It tracked the overall cycle well, but rapid changes in volume were harder to predict than stable overnight periods.
+
+```{r development-error-hour, fig.cap="Out-of-sample development error by hour of day: errors are measured on later observations which were not used to fit the model predicting them", fig.height=2.3}
+ggplot(development_hour_diagnostics, aes(hour, RMSE)) +
+  geom_line(colour = "steelblue4", linewidth = 0.7) +
+  geom_point(colour = "steelblue4", size = 1.5) +
+  scale_x_continuous(breaks = seq(0, 23, by = 3)) +
+  labs(
+    x = "Hour of day",
+    y = "RMSE (vehicles per hour)",
+    title = "Prediction was hardest around rapidly changing traffic peaks"
+  ) +
+  theme_minimal(base_size = 9) +
+  theme(plot.title = element_text(size = 10))
+```
+
+## Final holdout evaluation
+
+After model selection, both random-forest components were refitted using eligible development observations whose hourly traffic counts were complete by the 24-hour cut-off for the first holdout forecast. The adaptive final model was then evaluated on 2,204 previously protected hourly observations from July--September 2018 (Table 7). This is the same specification labelled "Adaptive final model" in Table 6, with its component forests refitted on the eligible development sample. "Frozen" means that the model design and adjustment settings were fixed before this evaluation; the weekly adjustment continued to update using only information available at each forecast date, as prescribed by that fixed design.
+
+```{r final-results-table}
+final_table <- final_holdout_results %>%
+  transmute(
+    Model = ifelse(
+      row_number() == 1,
+      "Temperature-precipitation ensemble",
+      "Adaptive final model"
+    ),
+    RMSE,
+    MAE,
+    `RMSE improvement` = ifelse(
+      row_number() == 1,
+      "--",
+      sprintf("%.2f%%", RMSE_improvement_percent)
+    ),
+    `MAE improvement` = ifelse(
+      row_number() == 1,
+      "--",
+      sprintf("%.2f%%", MAE_improvement_percent)
+    )
+  )
+
+kable(
+  final_table,
+  digits = 1, align = c("l", "r", "r", "r", "r"),
+  caption = "Final holdout performance"
+)
+```
+
+The adaptive adjustment reduced holdout RMSE from `r sprintf("%.1f", final_holdout_results$RMSE[1])` to **`r sprintf("%.1f", final_holdout_results$RMSE[2])` vehicles per hour**, an improvement of `r sprintf("%.2f", final_holdout_results$RMSE_improvement_percent[2])`%. MAE fell from `r sprintf("%.1f", final_holdout_results$MAE[1])` to **`r sprintf("%.1f", final_holdout_results$MAE[2])` vehicles per hour**, an improvement of `r sprintf("%.2f", final_holdout_results$MAE_improvement_percent[2])`%.
+
+The holdout result was better than the five-fold development average. However, this should not be interpreted as evidence that the model will always achieve the holdout error. One reason is that, as outlined in 'Coverage and chronological design' above, the usable data for training and final testing covered just a two-year period. Hence the final holdout period did not extend into winter and spring, but covered a three-month period in summer and early autumn. This period was more predictable in the development phase than some winter and late-autumn periods; and the forests were able to draw on the full, year-round data available in the development sample when predicting this final three-month period.
+
+
+## Practical interpretation of the final errors
+
+Table 8 summarizes the model's final holdout performance across a range of metrics.
+
+```{r holdout-diagnostics-table}
+kable(
+  holdout_diagnostics,
+  caption = "Practical interpretation of final holdout performance"
+)
+```
+
+The normalized figures divide MAE or RMSE by the mean observed traffic in the holdout period and multiply by 100. They therefore express the typical error relative to the overall average number of vehicles per hour, rather than as a percentage error for each individual hour. The final MAE of `r sprintf("%.1f", final_holdout_results$MAE[2])` vehicles per hour was `r sprintf("%.2f", 100 * final_holdout_results$MAE[2] / mean(holdout_evaluation$actual_traffic))`% of mean traffic. The median absolute error was only `r sprintf("%.1f", median(abs(holdout_evaluation$actual_traffic - holdout_evaluation$adaptive_prediction)))` vehicles per hour, showing that a minority of larger misses raised both MAE and, especially, RMSE. The negative mean error indicates modest overprediction of approximately `r sprintf("%.1f", -mean(holdout_evaluation$actual_traffic - holdout_evaluation$adaptive_prediction))` vehicles per hour.
+
+Figure 5 expresses the same performance in operational terms: `r sprintf("%.1f", 100 * mean(abs(holdout_evaluation$actual_traffic - holdout_evaluation$adaptive_prediction) <= 250))`% of predictions were within 250 vehicles per hour and `r sprintf("%.1f", 100 * mean(abs(holdout_evaluation$actual_traffic - holdout_evaluation$adaptive_prediction) <= 500))`% were within 500 vehicles per hour.
+
+```{r holdout-thresholds, fig.cap="Percentage of final holdout predictions within selected error thresholds", fig.height=2.4}
+ggplot(error_thresholds, aes(threshold, percentage)) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = sprintf("%.1f%%", percentage)),
+    vjust = -0.35,
+    size = 3
+  ) +
+  coord_cartesian(ylim = c(0, 100)) +
+  labs(
+    x = "Absolute-error threshold (vehicles per hour)",
+    y = "Predictions within threshold (%)",
+    title = "Most final predictions were close to observed traffic"
+  ) +
+  theme_minimal(base_size = 9) +
+  theme(plot.title = element_text(size = 10))
+```
+
+Figure 6 shows predicted and actual traffic levels across the complete final holdout period in weekly panels. Presenting every holdout observation avoids selecting a particularly favourable or unfavourable two-week interval, while the weekly panels keep the recurring daily peaks and troughs legible. The panels are descriptive only: they did not contribute to model fitting, model selection or any reported performance measure.
+
+```{r actual-predicted-holdout, fig.cap="Actual and predicted traffic throughout the final holdout period", fig.height=6.4}
+ggplot(holdout_weekly_plot, aes(hour_in_week)) +
+  geom_line(
+    aes(y = actual_traffic, colour = "Actual"),
+    linewidth = 0.35
+  ) +
+  geom_line(
+    aes(y = adaptive_prediction, colour = "Predicted"),
+    linewidth = 0.32,
+    alpha = 0.9
+  ) +
+  facet_wrap(~ week, ncol = 3) +
+  scale_x_continuous(
+    breaks = c(0, 48, 96, 144),
+    labels = c("Mon", "Wed", "Fri", "Sun")
+  ) +
+  scale_colour_manual(
+    values = c("Actual" = "grey20", "Predicted" = "firebrick3")
+  ) +
+  labs(
+    x = NULL,
+    y = "Vehicles per hour",
+    colour = NULL,
+    title = "The final model closely tracked recurring peaks and troughs",
+    subtitle = "Panel labels show the first displayed date"
+  ) +
+  theme_minimal(base_size = 8) +
+  theme(
+    legend.position = "top",
+    plot.title = element_text(size = 10),
+    strip.text = element_text(size = 7.5)
+  )
+```
+
+\FloatBarrier
+
+## Retrospective actual-weather sensitivity analysis
+
+After the definitive evaluation, an additional post-hoc sensitivity analysis was run to compare the main model (which used the latest eligible GFS data likely to be available at the 24-hour traffic forecast issue time) with a model based on actual reported weather observed at the traffic hour. To isolate the information difference cleanly, this analysis compared the two otherwise equivalent temperature--precipitation ensembles before the adaptive weekly adjustment. This analysis was not used to redesign or select the model, and the prospective adaptive result remains the definitive result.
+
+```{r weather-sensitivity-table}
+weather_table <- weather_sensitivity_results %>%
+  transmute(
+    `Weather information` = recode(
+      weather_information,
+      "Prospective 24-hour weather forecasts" = "Forecast weather",
+      "Retrospectively observed actual weather" = "Actual weather"
+    ),
+    RMSE,
+    MAE,
+    `RMSE difference` = if_else(
+      `Weather information` == "Forecast weather",
+      "-",
+      sprintf("%.1f", RMSE_difference_from_forecast)
+    ),
+    `MAE difference` = if_else(
+      `Weather information` == "Forecast weather",
+      "-",
+      sprintf("%.1f", MAE_difference_from_forecast)
+    )
+  )
+
+kable(
+  weather_table,
+  digits = 1, align = c("l", "r", "r", "r", "r"),
+  caption = "Post-hoc comparison of forecast and retrospectively observed weather"
+)
+```
+
+\vspace{-0.9\baselineskip}
+
+\begingroup
+\footnotesize
+\noindent\textit{Note:} Differences are measured relative to the forecast-weather model; negative values indicate lower error.
+\par
+\endgroup
+\vspace{0.7\baselineskip}
+
+As Table 9 shows, using actual weather data reduced RMSE by `r sprintf("%.2f", -weather_sensitivity_results$RMSE_difference_from_forecast[2])` vehicles per hour (`r sprintf("%.2f", -weather_sensitivity_results$RMSE_difference_percent[2])`%) and MAE by `r sprintf("%.2f", -weather_sensitivity_results$MAE_difference_from_forecast[2])` vehicles per hour (`r sprintf("%.2f", -weather_sensitivity_results$MAE_difference_percent[2])`%). The improvement was larger for RMSE, which gives greater weight to large errors. Together with the rolling-development results, the comparison indicates that using genuinely available weather forecasts---as highway authorities and other planners would have to do in reality---makes the tool operationally realistic without materially sacrificing average accuracy.
+
+# Conclusion
+
+Hourly traffic at the monitored Interstate 94 location followed strong recurring calendar patterns. Most of the predictive information was provided by hour of day and weekday, while holiday, seasonal and weather information supplied additional refinements. A single regression tree did not predict traffic numbers any more successfully than simply using the historical average for the corresponding weekday and hour. Random forests captured the interacting patterns more successfully.
+
+The final model combined two random forests that both used calendar information. One used temperature forecasts and the other used precipitation forecasts. The model then made a conservative adjustment based on how much higher or lower traffic had been than predicted at the same hour one week earlier. It achieved holdout RMSE of **`r sprintf("%.1f", final_holdout_results$RMSE[2])` vehicles per hour** and MAE of **`r sprintf("%.1f", final_holdout_results$MAE[2])` vehicles per hour**, equivalent to `r sprintf("%.2f", 100 * final_holdout_results$MAE[2] / mean(holdout_evaluation$actual_traffic))`% of mean traffic. Approximately `r sprintf("%.1f", 100 * mean(abs(holdout_evaluation$actual_traffic - holdout_evaluation$adaptive_prediction) <= 500))`% of predictions were within 500 vehicles per hour of the observed value.
+
+The project demonstrates that 24-hour traffic forecasts can be both operationally plausible and accurate when calendar structure, forecast weather and recently observed traffic patterns are combined carefully. Such predictions could support monitoring, staffing, maintenance planning, traveller information and preparations for expected high-volume periods. They should complement rather than replace live traffic monitoring, particularly because unusual incidents and local events are not represented directly.
+
+## Limitations and future work
+
+The data describe one westbound monitoring location, so the findings cannot automatically be generalized to other roads, directions or cities. Due to the limited timespan covered by the usable data, the final holdout covered only three months and did not include winter conditions. Earlier gaps also limited the modelling period, despite the longer nominal history of the UCI file.
+
+Weather forecasts came from one GFS grid point approximately 12 km from the counter, and using six-hour rather than hourly precipitation intervals. The 0.25-degree gridded data product supports its use as a proxy for broad conditions, but local surface weather---especially precipitation---can vary within that distance. The model could benefit from more precise localised weather forecasts. It could also benefit from weather forecast data covering the exact traffic hour being predicted, available at least 24 hours in advance. Information on road incidents, construction, major events and school calendars could also improve predictions. 
+
+Future work could test the model at multiple monitoring points and assess how well different prediction intervals capture the range of likely traffic volumes. It could also test models at multiple monitoring points and assess probabilistic prediction intervals rather than relying only on point estimates. If expanded to include data on related issues such as road accidents, this type of model could also be used to identify and anticipate 'hot spots' - where additional surveillance, supervision or traffic-calming measures might be beneficial at certain times or in certain conditions. 
+
+
+\newpage
+
+# References
+
+Breiman, L. (2001). Random forests. *Machine Learning*, 45, 5--32. https://doi.org/10.1023/A:1010933404324.
+
+Hogue, J. (2019). *Metro Interstate Traffic Volume*. UCI Machine Learning Repository. https://doi.org/10.24432/C5X60B. Licensed under CC BY 4.0.
+
+Liaw, A. and Wiener, M. (2002). Classification and regression by randomForest. *R News*, 2(3), 18--22.
+
+Minnesota Department of Transportation. (2018). *Automatic Traffic Recorder Monthly Report: Station 301*. Location recorded as west of North Victoria Street in St Paul. https://www.dot.state.mn.us/traffic/data/reports-atr.html.
+
+National Centers for Environmental Prediction. *NCEP GFS 0.25 Degree Global Forecast Grids*, NSF NCAR Research Data Archive dataset d084001. Accessed 20--21 October 2026. https://gdex.ucar.edu/datasets/d084001/.
+
+Reeves, H. D. (2016). The uncertainty of precipitation-type observations and its effect on the validation of forecast precipitation type. *Weather and Forecasting*, 31, 1961--1971. https://doi.org/10.1175/WAF-D-16-0068.1.
+
+Therneau, T., Atkinson, B., and Ripley, B. *rpart: Recursive Partitioning and Regression Trees*. R package.
+
+World Meteorological Organization. *Siting Classification for Surface Observing Stations on Land*. https://community.wmo.int/site/knowledge-hub/programmes-and-initiatives/instruments-and-methods-of-observation-programme-imop/siting-classification.
+
+# Acknowledgement - use of generative AI
+
+This project was conceived, implemented and documented by its named author, with selective use of OpenAI’s ChatGPT (https://chatgpt.com/) for research and technical input.  This input included identifying suitable data sources, resolving conceptual and methodological queries, and assisting with coding and visualisation techniques beyond those covered in the course material. In line with the guidance provided by HarvardX for this project, input from generative AI was used as sparingly as possible, and the author retains full responsibility for the submitted analysis, interpretation and conclusions.
